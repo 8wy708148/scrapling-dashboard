@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Scrapling Control</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: #0a0a0f; font-family: 'JetBrains Mono', monospace; }
+    @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.3} }
+    @keyframes slideIn { from{opacity:0;transform:translateY(8px)} to{opacity:1;transform:translateY(0)} }
+    input, select, button { font-family: 'JetBrains Mono', monospace; }
+    ::-webkit-scrollbar { width: 6px; }
+    ::-webkit-scrollbar-track { background: #111; }
+    ::-webkit-scrollbar-thumb { background: #333; border-radius: 3px; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.9/babel.min.js"></script>
+  <script type="text/babel">
+    const { useState, useEffect, useRef } = React;
+
+    const LOCAL_API = "http://localhost:8000";
+    const DEFAULT_VPS_IP = "187.77.204.76:8000";
+
+    // --- Utilities ---
+    function jsonToCsv(items) {
+      if (!items || !items.length) return "";
+      const flatten = (obj, pfx="") => { const o={}; for (const [k,v] of Object.entries(obj)) { const key=pfx?`${pfx}.${k}`:k; if(v&&typeof v==="object"&&!Array.isArray(v)) Object.assign(o,flatten(v,key)); else if(Array.isArray(v)) o[key]=v.join("; "); else o[key]=v; } return o; };
+      const flat=items.map(i=>flatten(i)); const cs=new Set(); flat.forEach(r=>Object.keys(r).forEach(k=>cs.add(k))); const cols=Array.from(cs);
+      const esc=v=>{if(v==null)return"";const s=String(v);return(s.includes(",")||s.includes('"')||s.includes("\n"))?'"'+s.replace(/"/g,'""')+'"':s;};
+      return[cols.map(esc).join(","),...flat.map(r=>cols.map(c=>esc(r[c])).join(","))].join("\n");
+    }
+    function downloadFile(c,f,m){const b=new Blob([c],{type:m}),a=document.createElement("a");a.href=URL.createObjectURL(b);a.download=f;document.body.appendChild(a);a.click();document.body.removeChild(a);URL.revokeObjectURL(a.href);}
+    function fmtDur(ms){if(!ms||ms<0)return"—";const s=Math.floor(ms/1000),m=Math.floor(s/60),h=Math.floor(m/60);if(h>0)return`${h}h ${m%60}m ${s%60}s`;if(m>0)return`${m}m ${s%60}s`;return`${s}s`;}
+
+    const STATUS_COLORS={completed:{bg:"#0a2e1a",text:"#34d399",dot:"#10b981"},running:{bg:"#1a1a0a",text:"#fbbf24",dot:"#f59e0b"},queued:{bg:"#1a1a2e",text:"#818cf8",dot:"#6366f1"},failed:{bg:"#2e0a0a",text:"#f87171",dot:"#ef4444"}};
+
+    function Pill({status}){const c=STATUS_COLORS[status]||STATUS_COLORS.queued;return(<span style={{background:c.bg,color:c.text,padding:"3px 10px",borderRadius:4,fontSize:11,fontWeight:600,letterSpacing:".05em",textTransform:"uppercase",display:"inline-flex",alignItems:"center",gap:5}}><span style={{width:6,height:6,borderRadius:"50%",background:c.dot,display:"inline-block",animation:status==="running"?"pulse 1.5s infinite":"none"}}/>{status}</span>);}
+    function Toggle({value,onChange,leftLabel,rightLabel}){return(<div style={{display:"flex",alignItems:"center",gap:10}}><span style={{fontSize:12,color:!value?"#e0e0e0":"#666",fontWeight:!value?700:400}}>{leftLabel}</span><button onClick={()=>onChange(!value)} style={{width:48,height:26,borderRadius:13,background:value?"#6366f1":"#333",border:"1px solid #444",cursor:"pointer",position:"relative",transition:"background .3s"}}><span style={{width:20,height:20,borderRadius:"50%",background:"#fff",position:"absolute",top:2,left:value?25:2,transition:"left .3s cubic-bezier(.4,0,.2,1)",boxShadow:"0 1px 3px rgba(0,0,0,.4)"}}/></button><span style={{fontSize:12,color:value?"#c4b5fd":"#666",fontWeight:value?700:400}}>{rightLabel}</span></div>);}
+    function ProgressBar({current,total,status}){const p=total>0?Math.min((current/total)*100,100):0;const color=status==="completed"?"#10b981":status==="running"?"#f59e0b":status==="failed"?"#ef4444":"#6366f1";return(<div style={{width:"100%",height:4,background:"#1a1a2e",borderRadius:2,overflow:"hidden"}}><div style={{width:`${p}%`,height:"100%",background:color,borderRadius:2,transition:"width .5s ease"}}/></div>);}
+    const sBtn=(bg,brd,col)=>({padding:"5px 12px",fontSize:10,background:bg,border:`1px solid ${brd}`,borderRadius:4,color:col,cursor:"pointer",fontFamily:"'JetBrains Mono',monospace",fontWeight:600});
+    const inp=(brd="#222",col="#e0e0e0")=>({width:"100%",padding:"10px 12px",background:"#111118",border:`1px solid ${brd}`,borderRadius:6,color:col,fontSize:12,outline:"none"});
+
+    // --- Inline Results Viewer ---
+    function InlineResults({apiBase,headers,jobId,itemCount,onClose}){
+      const [view,setView]=useState("json");const [items,setItems]=useState(null);const [msg,setMsg]=useState("");
+      useEffect(()=>{fetch(`${apiBase}/api/jobs/${jobId}/results`,{headers:headers()}).then(r=>r.json()).then(d=>setItems(d.items||[])).catch(()=>setItems([]));},[jobId]);
+      const flash=m=>{setMsg(m);setTimeout(()=>setMsg(""),2500);};
+      if(!items)return <div style={{padding:20,color:"#555",fontSize:11}}>Loading results...</div>;
+      return(
+        <div style={{marginTop:10,background:"#0a0a14",border:"1px solid #1a1a2e",borderRadius:8,overflow:"hidden",animation:"slideIn .25s ease"}} onClick={e=>e.stopPropagation()}>
+          <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"10px 14px",borderBottom:"1px solid #1a1a2e",flexWrap:"wrap",gap:8}}>
+            <div style={{display:"flex",alignItems:"center",gap:10}}>
+              <span style={{fontSize:11,color:"#555"}}>{items.length.toLocaleString()} items</span>
+              <div style={{display:"flex",borderRadius:5,overflow:"hidden",border:"1px solid #222"}}>
+                {["json","csv","table"].map(v=><button key={v} onClick={()=>setView(v)} style={{padding:"4px 12px",fontSize:10,fontWeight:600,textTransform:"uppercase",letterSpacing:".06em",border:"none",borderRight:"1px solid #222",cursor:"pointer",fontFamily:"'JetBrains Mono',monospace",background:view===v?"#6366f1":"#111118",color:view===v?"#fff":"#666"}}>{v}</button>)}
+              </div>
+            </div>
+            <div style={{display:"flex",gap:8,alignItems:"center"}}>
+              {msg&&<span style={{fontSize:10,color:"#34d399"}}>{msg}</span>}
+              <button onClick={()=>{downloadFile(JSON.stringify(items,null,2),`scrapling-${jobId}.json`,"application/json");flash("✓ JSON");}} style={sBtn("#0a1a2e","#1a2a4e","#60a5fa")}>⬇ JSON</button>
+              <button onClick={()=>{downloadFile(jsonToCsv(items),`scrapling-${jobId}.csv`,"text/csv");flash("✓ CSV");}} style={sBtn("#0a2e1a","#1a4e2a","#34d399")}>⬇ CSV</button>
+              <button onClick={onClose} style={{padding:"4px 10px",fontSize:10,background:"#1a1a2e",border:"1px solid #333",borderRadius:4,color:"#888",cursor:"pointer",fontFamily:"'JetBrains Mono',monospace"}}>✕</button>
+            </div>
+          </div>
+          <div style={{maxHeight:320,overflow:"auto"}}>
+            {view==="json"&&<pre style={{padding:14,margin:0,fontSize:11,color:"#94a3b8",lineHeight:1.6}}>{JSON.stringify(items.slice(0,15),null,2)}{items.length>15?`\n\n// ... ${items.length-15} more items`:""}</pre>}
+            {view==="csv"&&<pre style={{padding:14,margin:0,fontSize:11,color:"#94a3b8",lineHeight:1.6,whiteSpace:"pre"}}>{jsonToCsv(items.slice(0,20))}{items.length>20?`\n\n# ... ${items.length-20} more rows`:""}</pre>}
+            {view==="table"&&(()=>{const s=items.slice(0,40),cols=Object.keys(s[0]||{});return(<div style={{overflow:"auto"}}><table style={{width:"100%",borderCollapse:"collapse",minWidth:cols.length*150}}><thead><tr style={{position:"sticky",top:0,background:"#111128",zIndex:1}}><th style={{padding:"6px 10px",fontSize:10,color:"#6366f1",textTransform:"uppercase",borderBottom:"1px solid #1a1a2e",fontWeight:600,textAlign:"left"}}>#</th>{cols.map(c=><th key={c} style={{padding:"6px 10px",fontSize:10,color:"#6366f1",textTransform:"uppercase",borderBottom:"1px solid #1a1a2e",fontWeight:600,textAlign:"left",whiteSpace:"nowrap"}}>{c}</th>)}</tr></thead><tbody>{s.map((row,i)=><tr key={i} style={{borderBottom:"1px solid #111"}} onMouseEnter={e=>e.currentTarget.style.background="#0f0f1a"} onMouseLeave={e=>e.currentTarget.style.background="transparent"}><td style={{padding:"5px 10px",fontSize:11,color:"#333"}}>{i+1}</td>{cols.map(c=><td key={c} style={{padding:"5px 10px",fontSize:11,color:"#94a3b8",maxWidth:220,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{row[c]!=null?String(row[c]):""}</td>)}</tr>)}</tbody></table>{items.length>40&&<div style={{padding:"8px 14px",fontSize:10,color:"#555",borderTop:"1px solid #1a1a2e"}}>Showing 40 of {items.length.toLocaleString()}</div>}</div>);})()}
+          </div>
+        </div>
+      );
+    }
+
+    // --- Main App ---
+    function App(){
+      const [useVPS,setUseVPS]=useState(false);
+      const [useCustomVPS,setUseCustomVPS]=useState(false);
+      const [customVpsHost,setCustomVpsHost]=useState("");
+      const [vpsToken,setVpsToken]=useState("");
+      const [url,setUrl]=useState("");const [selector,setSelector]=useState("");
+      const [fetcher,setFetcher]=useState("stealthy");const [headless,setHeadless]=useState(true);
+      const [proxyOn,setProxyOn]=useState(false);const [proxyUrl,setProxyUrl]=useState("");
+      const [adaptive,setAdaptive]=useState(false);const [delay,setDelay]=useState(1.5);const [maxPages,setMaxPages]=useState(50);
+      const [tab,setTab]=useState("tasks");const [jobs,setJobs]=useState([]);
+      const [logs,setLogs]=useState([]);const [expandedId,setExpandedId]=useState(null);
+      const [healthy,setHealthy]=useState(null);const [tick,setTick]=useState(0);
+      const logRef=useRef(null);const wsRef=useRef(null);
+
+      const activeVpsHost=useCustomVPS?customVpsHost:DEFAULT_VPS_IP;
+      const apiBase=useVPS&&activeVpsHost?`http://${activeVpsHost}`:LOCAL_API;
+      const headers=()=>{const h={"Content-Type":"application/json"};if(useVPS&&vpsToken)h["Authorization"]=`Bearer ${vpsToken}`;return h;};
+
+      // Tick for live elapsed timers
+      useEffect(()=>{const iv=setInterval(()=>setTick(t=>t+1),1000);return()=>clearInterval(iv);},[]);
+
+      // Health check
+      useEffect(()=>{fetch(`${apiBase}/api/health`).then(r=>r.json()).then(()=>setHealthy(true)).catch(()=>setHealthy(false));},[apiBase]);
+
+      // Poll jobs
+      useEffect(()=>{const iv=setInterval(()=>{fetch(`${apiBase}/api/jobs`,{headers:headers()}).then(r=>r.json()).then(setJobs).catch(()=>{});},2000);return()=>clearInterval(iv);},[apiBase,vpsToken]);
+
+      // WebSocket logs for selected job
+      useEffect(()=>{
+        const running=jobs.find(j=>j.status==="running");
+        if(!running)return;
+        if(wsRef.current)wsRef.current.close();
+        const proto=apiBase.replace("http","ws");
+        const ws=new WebSocket(`${proto}/ws/jobs/${running.id}/logs`);
+        ws.onmessage=e=>{const entry=JSON.parse(e.data);setLogs(prev=>[...prev.slice(-80),entry]);};
+        wsRef.current=ws;
+        return()=>ws.close();
+      },[jobs.find(j=>j.status==="running")?.id]);
+
+      useEffect(()=>{if(logRef.current)logRef.current.scrollTop=logRef.current.scrollHeight;},[logs,tab]);
+
+      const submitJob=()=>{
+        if(!url)return;
+        fetch(`${apiBase}/api/jobs`,{method:"POST",headers:headers(),body:JSON.stringify({url,selectors:selector||".item",fetcher,headless,network_idle:true,adaptive,max_pages:maxPages,delay,proxy:{enabled:proxyOn,url:proxyUrl||null,rotate:true},auto_save:true})})
+          .then(r=>r.json()).then(j=>{setJobs(prev=>[j,...prev]);setUrl("");setSelector("");}).catch(err=>alert("Failed: "+err.message));
+      };
+
+      const downloadCsv=(jobId,count)=>{
+        fetch(`${apiBase}/api/jobs/${jobId}/results`,{headers:headers()}).then(r=>r.json()).then(d=>{
+          if(d.items&&d.items.length)downloadFile(jsonToCsv(d.items),`scrapling-${jobId}.csv`,"text/csv");
+        }).catch(()=>{});
+      };
+
+      const getEta=(j)=>{if(j.status!=="running"||!j.duration_s||!j.items_count)return null;/* ETA from server polling not available in simple mode */return null;};
+      const logColors={info:"#94a3b8",success:"#34d399",warn:"#fbbf24",error:"#f87171"};
+      const hasVpsJobs=jobs.some(j=>j.status==="running");
+
+      return(
+        <div style={{color:"#e0e0e0",minHeight:"100vh"}}>
+          {/* HEADER */}
+          <div style={{borderBottom:"1px solid #1a1a2e",padding:"14px 24px",display:"flex",justifyContent:"space-between",alignItems:"center",background:"linear-gradient(180deg,#0f0f18,#0a0a0f)"}}>
+            <div style={{display:"flex",alignItems:"center",gap:14}}>
+              <div style={{width:32,height:32,borderRadius:8,background:"linear-gradient(135deg,#6366f1,#8b5cf6)",display:"flex",alignItems:"center",justifyContent:"center",fontSize:16}}>🕷️</div>
+              <div><div style={{fontFamily:"'Space Grotesk',sans-serif",fontWeight:700,fontSize:16,letterSpacing:"-.02em"}}>Scrapling Control</div><div style={{fontSize:10,color:"#555",letterSpacing:".1em",textTransform:"uppercase"}}>Docker Dashboard v0.1</div></div>
+            </div>
+            <div style={{display:"flex",alignItems:"center",gap:20}}>
+              <Toggle value={useVPS} onChange={setUseVPS} leftLabel="LOCAL" rightLabel="VPS" />
+              <div style={{width:1,height:24,background:"#222"}}/>
+              <div style={{display:"flex",alignItems:"center",gap:6}}>
+                <span style={{width:8,height:8,borderRadius:"50%",background:healthy?"#10b981":healthy===false?"#ef4444":"#666",animation:healthy?"pulse 2s infinite":"none"}}/>
+                <span style={{fontSize:11,color:healthy?"#10b981":healthy===false?"#ef4444":"#666"}}>{healthy?useVPS?"VPS Online":"Connected":healthy===false?"Offline":"Checking..."}</span>
+                {useVPS&&activeVpsHost&&<span style={{fontSize:10,color:"#555",marginLeft:2}}>({activeVpsHost.split(":")[0]})</span>}
+              </div>
+            </div>
+          </div>
+
+          <div style={{display:"flex",height:"calc(100vh - 57px)"}}>
+            {/* SIDEBAR */}
+            <div style={{width:320,borderRight:"1px solid #1a1a2e",padding:20,overflowY:"auto",flexShrink:0}}>
+              {useVPS&&(
+                <div style={{background:"#110f1f",border:"1px solid #2d2554",borderRadius:8,padding:14,marginBottom:16,animation:"slideIn .3s ease"}}>
+                  <div style={{fontSize:11,fontWeight:600,color:"#8b5cf6",letterSpacing:".08em",textTransform:"uppercase",marginBottom:12}}>VPS Connection</div>
+                  <div style={{display:"flex",gap:0,marginBottom:12,borderRadius:6,overflow:"hidden",border:"1px solid #2d2554"}}>
+                    <button onClick={()=>setUseCustomVPS(false)} style={{flex:1,padding:"7px 0",fontSize:10,fontWeight:600,letterSpacing:".06em",textTransform:"uppercase",cursor:"pointer",border:"none",fontFamily:"'JetBrains Mono',monospace",background:!useCustomVPS?"#6366f1":"#0a0a14",color:!useCustomVPS?"#fff":"#666"}}>Default VPS</button>
+                    <button onClick={()=>setUseCustomVPS(true)} style={{flex:1,padding:"7px 0",fontSize:10,fontWeight:600,letterSpacing:".06em",textTransform:"uppercase",cursor:"pointer",border:"none",borderLeft:"1px solid #2d2554",fontFamily:"'JetBrains Mono',monospace",background:useCustomVPS?"#6366f1":"#0a0a14",color:useCustomVPS?"#fff":"#666"}}>Custom IP</button>
+                  </div>
+                  {!useCustomVPS?(<div style={{background:"#0a0a14",border:"1px solid #2d2554",borderRadius:6,padding:"10px 12px",marginBottom:8}}><div style={{fontSize:10,color:"#6366f180",marginBottom:4,textTransform:"uppercase",letterSpacing:".05em"}}>Default Server</div><div style={{display:"flex",alignItems:"center",gap:8}}><span style={{fontSize:13,color:"#c4b5fd",fontWeight:600}}>{DEFAULT_VPS_IP}</span><span style={{width:6,height:6,borderRadius:"50%",background:healthy?"#10b981":"#555",animation:healthy?"pulse 2s infinite":"none"}}/></div></div>):(<div><input value={customVpsHost} onChange={e=>setCustomVpsHost(e.target.value)} placeholder="your-vps-ip:8000" style={inp("#2d2554","#c4b5fd")}/></div>)}
+                  <input value={vpsToken} onChange={e=>setVpsToken(e.target.value)} placeholder="API bearer token" type="password" style={{...inp("#2d2554","#c4b5fd"),marginTop:8}}/>
+                  <div style={{marginTop:12,padding:10,background:"#0a0a14",borderRadius:6,border:"1px solid #1a1a2e"}}>
+                    <div style={{fontSize:10,color:"#555",textTransform:"uppercase",letterSpacing:".06em",marginBottom:8}}>Diagnostics</div>
+                    {[{l:"API Health",v:healthy?"/api/health ✓":"unreachable",ok:healthy},{l:"Active Jobs",v:`${jobs.filter(j=>j.status==="running").length} running`,ok:true}].map(d=>(
+                      <div key={d.l} style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:4}}>
+                        <span style={{fontSize:10,color:"#666"}}>{d.l}</span>
+                        <span style={{fontSize:10,color:d.ok?"#34d399":"#f87171",display:"flex",alignItems:"center",gap:4}}><span style={{width:5,height:5,borderRadius:"50%",background:d.ok?"#10b981":"#ef4444"}}/>{d.v}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div style={{fontSize:11,fontWeight:600,color:"#555",letterSpacing:".08em",textTransform:"uppercase",marginBottom:10}}>New Scrape Job</div>
+              <div style={{marginBottom:12}}><label style={{fontSize:10,color:"#666",display:"block",marginBottom:4,textTransform:"uppercase",letterSpacing:".05em"}}>Target URL</label><input value={url} onChange={e=>setUrl(e.target.value)} placeholder="https://example.com/listings" style={inp()} onFocus={e=>e.target.style.borderColor="#6366f1"} onBlur={e=>e.target.style.borderColor="#222"}/></div>
+              <div style={{marginBottom:12}}><label style={{fontSize:10,color:"#666",display:"block",marginBottom:4,textTransform:"uppercase",letterSpacing:".05em"}}>CSS Selector</label><input value={selector} onChange={e=>setSelector(e.target.value)} placeholder=".product-card, .listing" style={inp()} onFocus={e=>e.target.style.borderColor="#6366f1"} onBlur={e=>e.target.style.borderColor="#222"}/></div>
+              <div style={{marginBottom:12}}><label style={{fontSize:10,color:"#666",display:"block",marginBottom:4,textTransform:"uppercase",letterSpacing:".05em"}}>Fetcher</label>
+                <select value={fetcher} onChange={e=>setFetcher(e.target.value)} style={{...inp(),cursor:"pointer"}}><option value="stealthy">StealthyFetcher (anti-bot bypass)</option><option value="dynamic">DynamicFetcher (JS rendering)</option><option value="fetcher">Fetcher (fast HTTP)</option><option value="async">AsyncFetcher (concurrent)</option></select>
+              </div>
+              <div style={{display:"flex",gap:16,marginBottom:12,flexWrap:"wrap"}}>
+                {[["headless",headless,setHeadless,"Headless"],["adaptive",adaptive,setAdaptive,"Adaptive"],["proxy",proxyOn,setProxyOn,"Proxy"]].map(([k,v,fn,l])=><label key={k} style={{display:"flex",alignItems:"center",gap:6,cursor:"pointer",fontSize:12}}><input type="checkbox" checked={v} onChange={e=>fn(e.target.checked)} style={{accentColor:"#6366f1"}}/> {l}</label>)}
+              </div>
+              {proxyOn&&(<div style={{background:"#0f1210",border:"1px solid #1a2e1a",borderRadius:8,padding:12,marginBottom:12,animation:"slideIn .3s ease"}}><div style={{fontSize:10,color:"#34d399",marginBottom:6,fontWeight:600,textTransform:"uppercase",letterSpacing:".05em"}}>Proxy Config</div><input value={proxyUrl} onChange={e=>setProxyUrl(e.target.value)} placeholder="http://user:pass@host:port" style={inp("#1a2e1a","#34d399")}/></div>)}
+              <div style={{display:"flex",gap:10,marginBottom:14}}>
+                <div style={{flex:1}}><label style={{fontSize:10,color:"#666",display:"block",marginBottom:4,textTransform:"uppercase",letterSpacing:".05em"}}>Delay (s)</label><input type="number" value={delay} onChange={e=>setDelay(+e.target.value)} min={0} max={30} step={0.5} style={inp()}/></div>
+                <div style={{flex:1}}><label style={{fontSize:10,color:"#666",display:"block",marginBottom:4,textTransform:"uppercase",letterSpacing:".05em"}}>Max Pages</label><input type="number" value={maxPages} onChange={e=>setMaxPages(+e.target.value)} min={1} max={10000} style={inp()}/></div>
+              </div>
+              <button onClick={submitJob} style={{width:"100%",padding:"12px 16px",background:url?"linear-gradient(135deg,#6366f1,#7c3aed)":"#1a1a2e",border:"none",borderRadius:8,color:url?"#fff":"#555",fontSize:13,fontWeight:600,cursor:url?"pointer":"default",fontFamily:"'Space Grotesk',sans-serif",opacity:url?1:0.6}}>{useVPS?"⬆ Send to VPS":"▶ Start Locally"}</button>
+
+              <div style={{marginTop:24,padding:14,background:"#111118",borderRadius:8,border:"1px solid #1a1a2e"}}>
+                <div style={{fontSize:10,color:"#555",textTransform:"uppercase",letterSpacing:".08em",marginBottom:10}}>Session Stats</div>
+                <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10}}>
+                  {[{l:"Jobs",v:jobs.length},{l:"Running",v:jobs.filter(j=>j.status==="running").length},{l:"Items",v:jobs.reduce((a,j)=>a+(j.items_count||0),0).toLocaleString()},{l:"Errors",v:jobs.reduce((a,j)=>a+(j.errors||0),0)}].map(s=><div key={s.l}><div style={{fontSize:18,fontWeight:700,fontFamily:"'Space Grotesk',sans-serif"}}>{s.v}</div><div style={{fontSize:10,color:"#555"}}>{s.l}</div></div>)}
+                </div>
+              </div>
+            </div>
+
+            {/* MAIN */}
+            <div style={{flex:1,display:"flex",flexDirection:"column",overflow:"hidden"}}>
+              <div style={{display:"flex",borderBottom:"1px solid #1a1a2e",background:"#0d0d14"}}>
+                {["tasks","logs"].map(t=><button key={t} onClick={()=>setTab(t)} style={{padding:"10px 20px",background:"none",border:"none",borderBottom:tab===t?"2px solid #6366f1":"2px solid transparent",color:tab===t?"#e0e0e0":"#555",fontSize:12,fontWeight:600,cursor:"pointer",textTransform:"uppercase",letterSpacing:".08em",fontFamily:"'JetBrains Mono',monospace"}}>{t}</button>)}
+              </div>
+              <div style={{flex:1,overflow:"auto",padding:20}}>
+                {/* TASKS */}
+                {tab==="tasks"&&(<div>
+                  {jobs.length===0&&<div style={{color:"#333",padding:40,textAlign:"center",fontSize:13}}>No jobs yet — submit one from the sidebar</div>}
+                  {jobs.map((job,i)=>{
+                    const isExp=expandedId===job.id;
+                    return(
+                      <div key={job.id} style={{background:"#0d0d14",border:"1px solid #1a1a2e",borderRadius:8,padding:14,marginBottom:10,animation:`slideIn .3s ease ${i*0.06}s both`,transition:"border-color .15s"}} onMouseEnter={e=>e.currentTarget.style.borderColor="#333"} onMouseLeave={e=>e.currentTarget.style.borderColor="#1a1a2e"}>
+                        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8}}>
+                          <div style={{display:"flex",alignItems:"center",gap:10,flex:1,minWidth:0}}>
+                            <Pill status={job.status}/>
+                            <span style={{fontSize:12,color:"#c0c0d0",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{job.url}</span>
+                          </div>
+                          <div style={{display:"flex",alignItems:"center",gap:6,flexShrink:0}}>
+                            <span style={{fontSize:10,padding:"2px 8px",borderRadius:3,background:"#1a2e1a",color:"#34d399",fontWeight:600,textTransform:"uppercase"}}>{job.fetcher}</span>
+                            {job.status==="completed"&&(<><button onClick={()=>setExpandedId(isExp?null:job.id)} style={{...sBtn(isExp?"#6366f1":"#0a1a2e",isExp?"#6366f1":"#1a2a4e",isExp?"#fff":"#60a5fa")}}>{isExp?"▾ Close":"▸ View"}</button><button onClick={()=>downloadCsv(job.id,job.items_count)} style={sBtn("#0a2e1a","#1a4e2a","#34d399")}>⬇ CSV</button></>)}
+                            {job.status==="running"&&<button style={sBtn("#2e0a0a","#4a1a1a","#f87171")}>STOP</button>}
+                          </div>
+                        </div>
+                        <div style={{display:"flex",gap:20,marginTop:8,fontSize:10,color:"#666",flexWrap:"wrap"}}>
+                          <span>Selector: <code style={{color:"#fbbf24"}}>{job.selectors}</code></span>
+                          <span>Items: <span style={{color:"#e0e0e0",fontWeight:600}}>{(job.items_count||0).toLocaleString()}</span></span>
+                          {job.errors>0&&<span>Errors: <span style={{color:"#f87171"}}>{job.errors}</span></span>}
+                          {job.status==="running"&&job.duration_s!=null&&<span>Elapsed: <span style={{color:"#fbbf24"}}>{fmtDur(job.duration_s*1000)}</span></span>}
+                          {job.status==="completed"&&job.duration_s!=null&&<span>Duration: <span style={{color:"#34d399"}}>{fmtDur(job.duration_s*1000)}</span></span>}
+                          {job.status==="queued"&&<span style={{color:"#818cf8"}}>Waiting in queue...</span>}
+                        </div>
+                        {isExp&&job.status==="completed"&&<InlineResults apiBase={apiBase} headers={headers} jobId={job.id} itemCount={job.items_count} onClose={()=>setExpandedId(null)}/>}
+                      </div>
+                    );
+                  })}
+                </div>)}
+
+                {/* LOGS */}
+                {tab==="logs"&&(<div ref={logRef} style={{fontSize:12,lineHeight:1.8}}>
+                  {logs.length===0&&<div style={{color:"#333",padding:40,textAlign:"center"}}>Logs will stream here when a job is running</div>}
+                  {logs.map((log,i)=><div key={i} style={{display:"flex",gap:12}}><span style={{color:"#333",flexShrink:0}}>{log.t}</span><span style={{color:logColors[log.level]||"#94a3b8"}}>{log.msg}</span></div>)}
+                  {jobs.some(j=>j.status==="running")&&<div style={{display:"flex",alignItems:"center",gap:8,marginTop:4,color:"#333"}}><span style={{animation:"pulse 1s infinite"}}>▊</span><span style={{fontSize:11}}>streaming...</span></div>}
+                </div>)}
+              </div>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+  </script>
+</body>
+</html>
