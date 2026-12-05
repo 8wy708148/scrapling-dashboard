@@ -1,0 +1,5 @@
+{$SCRAPLING_VPS_HOST} {
+    reverse_proxy dashboard:8791 {
+        flush_interval -1
+    }
+}

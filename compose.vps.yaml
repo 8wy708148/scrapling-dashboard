@@ -1,0 +1,43 @@
+services:
+  dashboard:
+    build:
+      context: ./backend
+      args:
+        SCRAPLING_IMAGE: ${SCRAPLING_IMAGE:-jqeif6t1qjgm6w.xuanyuan.run/pyd4vinci/scrapling:0.5.2}
+    init: true
+    restart: unless-stopped
+    shm_size: 512mb
+    ports:
+      - "127.0.0.1:${SCRAPLING_VPS_PORT:-8791}:8791"
+    environment:
+      SCRAPLING_DASHBOARD_REMOTE: "1"
+      SCRAPLING_DASHBOARD_TOKEN: ${SCRAPLING_DASHBOARD_TOKEN:?Set SCRAPLING_DASHBOARD_TOKEN}
+      SCRAPLING_DASHBOARD_PROXY: ${SCRAPLING_DASHBOARD_PROXY:-}
+    volumes:
+      - data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8791/health', timeout=3).close()"]
+      interval: 10s
+      timeout: 4s
+      retries: 4
+  https:
+    profiles: ["https"]
+    image: jqeif6t1qjgm6w.xuanyuan.run/library/caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      dashboard:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      SCRAPLING_VPS_HOST: ${SCRAPLING_VPS_HOST:-localhost}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - tls:/data
+      - caddy_config:/config
+
+volumes:
+  data:
+  tls:
+  caddy_config:
