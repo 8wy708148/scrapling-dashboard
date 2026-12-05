@@ -1,24 +1,12 @@
-# ---------------------------------------------------------------------------
-# Scrapling Dashboard — Backend
-# Base: official Scrapling image (includes browsers + all extras)
-# Layer: FastAPI + uvicorn for the REST/WS API
-# ---------------------------------------------------------------------------
-FROM pyd4vinci/scrapling:latest
-
+ARG SCRAPLING_IMAGE=scrapling:local
+FROM ${SCRAPLING_IMAGE}
+ENV UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple \
+    PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
 WORKDIR /app
-
-# Install API deps (Scrapling is already in the base image)
-COPY requirements.txt .
-RUN pip install --no-cache-dir --break-system-packages -r requirements.txt
-
-# Install browser deps for StealthyFetcher / DynamicFetcher
-RUN scrapling install
-
-COPY app.py .
-
-# Persist scraped results across restarts
-VOLUME ["/data/results"]
-
-EXPOSE 8000
-
-CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+COPY requirements.txt /tmp/scrapling-dashboard-requirements.txt
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv pip install --python /app/.venv/bin/python -r /tmp/scrapling-dashboard-requirements.txt
+COPY app.py crawl.py store.py /app/scrapling_dashboard/
+EXPOSE 8791
+ENTRYPOINT ["/app/.venv/bin/python", "-m", "uvicorn"]
+CMD ["scrapling_dashboard.app:app", "--host", "0.0.0.0", "--port", "8791", "--no-proxy-headers", "--no-access-log"]
